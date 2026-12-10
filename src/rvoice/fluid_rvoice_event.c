@@ -124,7 +124,7 @@ fluid_rvoice_eventhandler_t *
 new_fluid_rvoice_eventhandler(int queuesize,
                               int finished_voices_size, int bufs, int fx_bufs, int fx_units,
                               fluid_real_t sample_rate_max, fluid_real_t sample_rate,
-                              int reverb_type, int extra_threads, int prio)
+                              int reverb_type, int extra_threads, int prio, int channel_tap)
 {
     fluid_rvoice_eventhandler_t *eventhandler = FLUID_NEW(fluid_rvoice_eventhandler_t);
 
@@ -157,7 +157,7 @@ new_fluid_rvoice_eventhandler(int queuesize,
 
     eventhandler->mixer = new_fluid_rvoice_mixer(bufs, fx_bufs, fx_units,
                           sample_rate_max, sample_rate, reverb_type,
-                          eventhandler, extra_threads, prio);
+                          eventhandler, extra_threads, prio, channel_tap);
 
     if(eventhandler->mixer == NULL)
     {

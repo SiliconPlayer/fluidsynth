@@ -462,6 +462,12 @@ void fluid_voice_start(fluid_voice_t *voice)
     voice->channel->synth->active_voice_count++;
 }
 
+/* Report the voice's MIDI channel to the rvoice, for the channel tap mix. */
+void fluid_voice_set_midi_channel(fluid_voice_t *voice)
+{
+    UPDATE_RVOICE_I1(fluid_rvoice_set_midi_channel, voice->chan);
+}
+
 /**
  * Calculate the amplitude of a voice.
  *

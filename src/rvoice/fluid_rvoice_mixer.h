@@ -43,7 +43,11 @@ int fluid_rvoice_mixer_get_active_voices(fluid_rvoice_mixer_t *mixer);
 #endif
 fluid_rvoice_mixer_t *new_fluid_rvoice_mixer(int buf_count, int fx_buf_count, int fx_units,
         fluid_real_t sample_rate_max, fluid_real_t sample_rate,
-        int reverb_type, fluid_rvoice_eventhandler_t *, int, int);
+        int reverb_type, fluid_rvoice_eventhandler_t *, int, int, int);
+
+int fluid_rvoice_mixer_get_channel_tap(fluid_rvoice_mixer_t *mixer, int chan,
+                                       const fluid_real_t **left, const fluid_real_t **right,
+                                       int *frames);
 
 void delete_fluid_rvoice_mixer(fluid_rvoice_mixer_t *);
 
@@ -63,6 +67,7 @@ fluid_rvoice_mixer_chorus_get_param(const fluid_rvoice_mixer_t *mixer,
 
 
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_mixer_add_voice);
+DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_mixer_set_channel_tap);
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_mixer_set_samplerate);
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_mixer_set_polyphony);
 

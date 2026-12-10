@@ -73,6 +73,11 @@ struct _fluid_mixer_buffers_t
      */
     fluid_real_t *fx_left_buf;
     fluid_real_t *fx_right_buf;
+
+    /** Per-MIDI-channel dry tap buffers (16 stereo pairs), used only when
+     * the mixer was created with channel_tap enabled; NULL otherwise. */
+    fluid_real_t *chan_left_buf;
+    fluid_real_t *chan_right_buf;
 };
 
 typedef struct _fluid_mixer_fx_t fluid_mixer_fx_t;
@@ -104,7 +109,8 @@ struct _fluid_rvoice_mixer_t
     int fx_units;
     int with_reverb;        /**< Should the synth use the built-in reverb unit? */
     int with_chorus;        /**< Should the synth use the built-in chorus unit? */
-    int mix_fx_to_out;      /**< Should the effects be mixed in with the primary output? */
+    int mix_fx_to_out;
+    int channel_tap; /**< Accumulate per-MIDI-channel dry submixes */
 
 #ifdef SIGNALSMITH_SUPPORT
     fluid_limiter_t *limiter;
@@ -439,15 +445,65 @@ get_dest_buf(fluid_rvoice_buffers_t *buffers, int index,
  * @param dest_bufs Array of buffers to mixdown to
  * @param dest_bufcount Length of dest_bufs (i.e count of buffers)
  */
+/* Mix dsp_buf into one destination buffer with linearly interpolated amps. */
+static FLUID_INLINE void
+fluid_rvoice_mix_into(fluid_real_t *FLUID_RESTRICT buf,
+                      const fluid_real_t *FLUID_RESTRICT dsp_buf,
+                      int start_block, int sample_count,
+                      fluid_real_t current_amp, fluid_real_t target_amp)
+{
+    int dsp_i;
+    fluid_real_t amp_incr = (target_amp - current_amp) / FLUID_BUFSIZE;
+
+    buf += start_block * FLUID_BUFSIZE;
+    FLUID_ASSERT((uintptr_t)buf % FLUID_DEFAULT_ALIGNMENT == 0);
+
+    /* For the first FLUID_BUFSIZE samples, linearly interpolate the buffer
+     * amplitude to avoid clicks/pops when rapidly changing pan (issue 768).
+     * Separate loops let compilers auto-vectorize. */
+    if(sample_count < FLUID_BUFSIZE)
+    {
+        /* scalar loop variant, the voice will have finished afterwards */
+        for(dsp_i = 0; dsp_i < sample_count; dsp_i++)
+        {
+            buf[dsp_i] += current_amp * dsp_buf[dsp_i];
+            current_amp += amp_incr;
+        }
+    }
+    else
+    {
+        /* vectorizable loop; cannot increment current_amp in-loop (dependency) */
+        #pragma omp simd aligned(dsp_buf,buf:FLUID_DEFAULT_ALIGNMENT)
+        for(dsp_i = 0; dsp_i < FLUID_BUFSIZE; dsp_i++)
+        {
+            buf[dsp_i] += (current_amp + amp_incr * dsp_i) * dsp_buf[dsp_i];
+        }
+
+        if(target_amp > 0)
+        {
+            #pragma omp simd aligned(dsp_buf,buf:FLUID_DEFAULT_ALIGNMENT)
+            for(dsp_i = FLUID_BUFSIZE; dsp_i < sample_count; dsp_i++)
+            {
+                buf[dsp_i] += target_amp * dsp_buf[dsp_i];
+            }
+        }
+    }
+}
+
 static void
 fluid_rvoice_buffers_mix(fluid_rvoice_buffers_t *buffers,
                          const fluid_real_t *FLUID_RESTRICT dsp_buf,
                          int start_block, int sample_count,
-                         fluid_real_t **dest_bufs, int dest_bufcount)
+                         fluid_real_t **dest_bufs, int dest_bufcount,
+                         fluid_real_t **tap_bufs)
 {
     /* buffers count to mixdown to */
     int bufcount = buffers->count;
-    int i, dsp_i;
+    int i;
+    /* Dry L/R amps saved before the main loop overwrites current_amp;
+     * the channel tap (tap_bufs, may be NULL) mirrors them. */
+    fluid_real_t tap_current[2] = {0.0f, 0.0f};
+    fluid_real_t tap_target[2] = {0.0f, 0.0f};
 
     /* if there is nothing to mix, return immediately */
     if(sample_count <= 0 || dest_bufcount <= 0)
@@ -459,65 +515,44 @@ fluid_rvoice_buffers_mix(fluid_rvoice_buffers_t *buffers,
     dsp_buf += start_block * FLUID_BUFSIZE;
     FLUID_ASSERT((uintptr_t)dsp_buf % FLUID_DEFAULT_ALIGNMENT == 0);
 
+    if(tap_bufs != NULL)
+    {
+        for(i = 0; i < bufcount && i < 2; i++)
+        {
+            tap_current[i] = buffers->bufs[i].current_amp;
+            tap_target[i] = buffers->bufs[i].target_amp;
+        }
+    }
+
     /* mixdown for each buffer */
     for(i = 0; i < bufcount; i++)
     {
         fluid_real_t *FLUID_RESTRICT buf = get_dest_buf(buffers, i, dest_bufs, dest_bufcount);
         fluid_real_t target_amp = buffers->bufs[i].target_amp;
         fluid_real_t current_amp = buffers->bufs[i].current_amp;
-        fluid_real_t amp_incr;
 
         if(buf == NULL || (current_amp == 0.0f && target_amp == 0.0f))
         {
             continue;
         }
 
-        amp_incr = (target_amp - current_amp) / FLUID_BUFSIZE;
+        fluid_rvoice_mix_into(buf, dsp_buf, start_block, sample_count, current_amp, target_amp);
 
-        buf += start_block * FLUID_BUFSIZE;
-        FLUID_ASSERT((uintptr_t)buf % FLUID_DEFAULT_ALIGNMENT == 0);
-
-        /* Mixdown sample_count samples in the current buffer buf
-         *
-         * For the first FLUID_BUFSIZE samples, we linearly interpolate the buffers amplitude to
-         * avoid clicks/pops when rapidly changing the channels panning (issue 768).
-         * 
-         * We could have squashed this into one single loop by using an if clause within the loop body.
-         * But it seems like having two separate loops is easier for compilers to understand, and therefore
-         * auto-vectorizing the loops.
-         */
-        if(sample_count < FLUID_BUFSIZE)
-        {
-            // scalar loop variant, the voice will have finished afterwards
-            for(dsp_i = 0; dsp_i < sample_count; dsp_i++)
-            {
-                buf[dsp_i] += current_amp * dsp_buf[dsp_i];
-                current_amp += amp_incr;
-            }
-        }
-        else
-        {
-            // here goes the vectorizable loop
-            #pragma omp simd aligned(dsp_buf,buf:FLUID_DEFAULT_ALIGNMENT)
-            for(dsp_i = 0; dsp_i < FLUID_BUFSIZE; dsp_i++)
-            {
-                // We cannot simply increment current_amp by amp_incr during every iteration, as this would create a dependency and prevent vectorization.
-                buf[dsp_i] += (current_amp + amp_incr * dsp_i) * dsp_buf[dsp_i];
-            }
-            
-            // we have reached the target_amp
-            if(target_amp > 0)
-            {
-                /* Note, that this loop could be unrolled by FLUID_BUFSIZE elements */
-                #pragma omp simd aligned(dsp_buf,buf:FLUID_DEFAULT_ALIGNMENT)
-                for(dsp_i = FLUID_BUFSIZE; dsp_i < sample_count; dsp_i++)
-                {
-                    buf[dsp_i] += target_amp * dsp_buf[dsp_i];
-                }
-            }
-        }
-        
         buffers->bufs[i].current_amp = target_amp;
+    }
+
+    if(tap_bufs != NULL)
+    {
+        for(i = 0; i < bufcount && i < 2; i++)
+        {
+            if(tap_bufs[i] == NULL || (tap_current[i] == 0.0f && tap_target[i] == 0.0f))
+            {
+                continue;
+            }
+
+            fluid_rvoice_mix_into(tap_bufs[i], dsp_buf, start_block, sample_count,
+                                  tap_current[i], tap_target[i]);
+        }
     }
 }
 
@@ -532,6 +567,20 @@ fluid_mixer_buffers_render_one(fluid_mixer_buffers_t *buffers,
                                unsigned int dest_bufcount, fluid_real_t *src_buf, int blockcount)
 {
     int i, total_samples = 0, last_block_mixed = 0;
+    fluid_real_t *tap_bufs[2] = {NULL, NULL};
+    fluid_real_t **tap_arg = NULL;
+
+    if(buffers->mixer->channel_tap && rvoice->chan >= 0 && rvoice->chan < 16 &&
+       buffers->chan_left_buf != NULL)
+    {
+        fluid_real_t *base_l = static_cast<fluid_real_t *>(fluid_align_ptr(buffers->chan_left_buf, FLUID_DEFAULT_ALIGNMENT));
+        fluid_real_t *base_r = static_cast<fluid_real_t *>(fluid_align_ptr(buffers->chan_right_buf, FLUID_DEFAULT_ALIGNMENT));
+        const int chan_offset = rvoice->chan * FLUID_BUFSIZE * FLUID_MIXER_MAX_BUFFERS_DEFAULT;
+
+        tap_bufs[0] = base_l + chan_offset;
+        tap_bufs[1] = base_r + chan_offset;
+        tap_arg = tap_bufs;
+    }
 
     for(i = 0; i < blockcount; i++)
     {
@@ -543,7 +592,7 @@ fluid_mixer_buffers_render_one(fluid_mixer_buffers_t *buffers,
             /* the voice is silent, mix back all the previously rendered sound */
             fluid_rvoice_buffers_mix(&rvoice->buffers, src_buf, last_block_mixed,
                                      total_samples - (last_block_mixed * FLUID_BUFSIZE),
-                                     dest_bufs, dest_bufcount);
+                                     dest_bufs, dest_bufcount, tap_arg);
 
             last_block_mixed = i + 1; /* future block start index to mix from */
             total_samples += FLUID_BUFSIZE; /* accumulate samples count rendered */
@@ -564,7 +613,7 @@ fluid_mixer_buffers_render_one(fluid_mixer_buffers_t *buffers,
     /* Now mix the remaining blocks from last_block_mixed to total_sample */
     fluid_rvoice_buffers_mix(&rvoice->buffers, src_buf, last_block_mixed,
                              total_samples - (last_block_mixed * FLUID_BUFSIZE),
-                             dest_bufs, dest_bufcount);
+                             dest_bufs, dest_bufcount, tap_arg);
 
     if(total_samples < blockcount * FLUID_BUFSIZE)
     {
@@ -724,6 +773,18 @@ fluid_mixer_buffers_zero(fluid_mixer_buffers_t *buffers, int current_blockcount)
         FLUID_MEMSET(&buf_l[i * FLUID_MIXER_MAX_BUFFERS_DEFAULT * FLUID_BUFSIZE], 0, size);
         FLUID_MEMSET(&buf_r[i * FLUID_MIXER_MAX_BUFFERS_DEFAULT * FLUID_BUFSIZE], 0, size);
     }
+
+    if(buffers->mixer->channel_tap && buffers->chan_left_buf != NULL)
+    {
+        buf_l = static_cast<fluid_real_t *>(fluid_align_ptr(buffers->chan_left_buf, FLUID_DEFAULT_ALIGNMENT));
+        buf_r = static_cast<fluid_real_t *>(fluid_align_ptr(buffers->chan_right_buf, FLUID_DEFAULT_ALIGNMENT));
+
+        for(i = 0; i < 16; i++)
+        {
+            FLUID_MEMSET(&buf_l[i * FLUID_MIXER_MAX_BUFFERS_DEFAULT * FLUID_BUFSIZE], 0, size);
+            FLUID_MEMSET(&buf_r[i * FLUID_MIXER_MAX_BUFFERS_DEFAULT * FLUID_BUFSIZE], 0, size);
+        }
+    }
 }
 
 static int
@@ -758,6 +819,21 @@ fluid_mixer_buffers_init(fluid_mixer_buffers_t *buffers, fluid_rvoice_mixer_t *m
     {
         FLUID_LOG(FLUID_ERR, "Out of memory");
         return 0;
+    }
+
+    buffers->chan_left_buf = NULL;
+    buffers->chan_right_buf = NULL;
+
+    if(mixer->channel_tap)
+    {
+        buffers->chan_left_buf = FLUID_ARRAY_ALIGNED(fluid_real_t, 16 * samplecount, FLUID_DEFAULT_ALIGNMENT);
+        buffers->chan_right_buf = FLUID_ARRAY_ALIGNED(fluid_real_t, 16 * samplecount, FLUID_DEFAULT_ALIGNMENT);
+
+        if((buffers->chan_left_buf == NULL) || (buffers->chan_right_buf == NULL))
+        {
+            FLUID_LOG(FLUID_ERR, "Out of memory");
+            return 0;
+        }
     }
 
     buffers->finished_voices = NULL;
@@ -836,7 +912,7 @@ new_fluid_rvoice_mixer(int buf_count, int fx_buf_count, int fx_units,
                        fluid_real_t sample_rate,
                        int reverb_type,
                        fluid_rvoice_eventhandler_t *evthandler,
-                       int extra_threads, int prio)
+                       int extra_threads, int prio, int channel_tap)
 {
     int i;
     fluid_rvoice_mixer_t *mixer = new(std::nothrow) fluid_rvoice_mixer_t();
@@ -876,6 +952,8 @@ new_fluid_rvoice_mixer(int buf_count, int fx_buf_count, int fx_units,
             goto error_recovery;
         }
     }
+
+    mixer->channel_tap = channel_tap;
 
     if(!fluid_mixer_buffers_init(&mixer->buffers, mixer))
     {
@@ -919,6 +997,8 @@ fluid_mixer_buffers_free(fluid_mixer_buffers_t *buffers)
     FLUID_FREE(buffers->right_buf);
     FLUID_FREE(buffers->fx_left_buf);
     FLUID_FREE(buffers->fx_right_buf);
+    FLUID_FREE(buffers->chan_left_buf);
+    FLUID_FREE(buffers->chan_right_buf);
 }
 
 void delete_fluid_rvoice_mixer(fluid_rvoice_mixer_t *mixer)
@@ -1198,6 +1278,13 @@ DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_mixer_reverb_enable)
     mixer->with_reverb = on;
 }
 
+DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_mixer_set_channel_tap)
+{
+    fluid_rvoice_mixer_t *mixer = static_cast<fluid_rvoice_mixer_t *>(obj);
+
+    mixer->channel_tap = param[0].i;
+}
+
 /* @deprecated: use fluid_rvoice_mixer_chorus_enable instead */
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_mixer_set_chorus_enabled)
 {
@@ -1332,6 +1419,34 @@ int fluid_rvoice_mixer_get_bufs(fluid_rvoice_mixer_t *mixer,
     *left = static_cast<fluid_real_t *>(fluid_align_ptr(mixer->buffers.left_buf, FLUID_DEFAULT_ALIGNMENT));
     *right = static_cast<fluid_real_t *>(fluid_align_ptr(mixer->buffers.right_buf, FLUID_DEFAULT_ALIGNMENT));
     return mixer->buffers.buf_count;
+}
+
+int fluid_rvoice_mixer_get_channel_tap(fluid_rvoice_mixer_t *mixer, int chan,
+                                       const fluid_real_t **left, const fluid_real_t **right,
+                                       int *frames)
+{
+    int offset;
+
+    fluid_return_val_if_fail(mixer != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(left != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(right != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(chan >= 0 && chan < 16, FLUID_FAILED);
+
+    if(!mixer->channel_tap || mixer->buffers.chan_left_buf == NULL)
+    {
+        return FLUID_FAILED;
+    }
+
+    offset = chan * FLUID_BUFSIZE * FLUID_MIXER_MAX_BUFFERS_DEFAULT;
+    *left = static_cast<fluid_real_t *>(fluid_align_ptr(mixer->buffers.chan_left_buf, FLUID_DEFAULT_ALIGNMENT)) + offset;
+    *right = static_cast<fluid_real_t *>(fluid_align_ptr(mixer->buffers.chan_right_buf, FLUID_DEFAULT_ALIGNMENT)) + offset;
+
+    if(frames != NULL)
+    {
+        *frames = mixer->current_blockcount * FLUID_BUFSIZE;
+    }
+
+    return FLUID_OK;
 }
 
 int fluid_rvoice_mixer_get_fx_bufs(fluid_rvoice_mixer_t *mixer,
@@ -1489,6 +1604,37 @@ fluid_mixer_buffers_mix(fluid_mixer_buffers_t *dst, fluid_mixer_buffers_t *src, 
         {
             int dsp_i = i * FLUID_MIXER_MAX_BUFFERS_DEFAULT * FLUID_BUFSIZE + j;
             base_dst[dsp_i] += base_src[dsp_i];
+        }
+    }
+
+    if(dst->mixer->channel_tap && dst->chan_left_buf != NULL && src->chan_left_buf != NULL)
+    {
+        base_src = static_cast<fluid_real_t *>(fluid_align_ptr(src->chan_left_buf, FLUID_DEFAULT_ALIGNMENT));
+        base_dst = static_cast<fluid_real_t *>(fluid_align_ptr(dst->chan_left_buf, FLUID_DEFAULT_ALIGNMENT));
+
+        for(i = 0; i < 16; i++)
+        {
+            #pragma omp simd aligned(base_dst,base_src:FLUID_DEFAULT_ALIGNMENT)
+
+            for(j = 0; j < scount; j++)
+            {
+                int dsp_i = i * FLUID_MIXER_MAX_BUFFERS_DEFAULT * FLUID_BUFSIZE + j;
+                base_dst[dsp_i] += base_src[dsp_i];
+            }
+        }
+
+        base_src = static_cast<fluid_real_t *>(fluid_align_ptr(src->chan_right_buf, FLUID_DEFAULT_ALIGNMENT));
+        base_dst = static_cast<fluid_real_t *>(fluid_align_ptr(dst->chan_right_buf, FLUID_DEFAULT_ALIGNMENT));
+
+        for(i = 0; i < 16; i++)
+        {
+            #pragma omp simd aligned(base_dst,base_src:FLUID_DEFAULT_ALIGNMENT)
+
+            for(j = 0; j < scount; j++)
+            {
+                int dsp_i = i * FLUID_MIXER_MAX_BUFFERS_DEFAULT * FLUID_BUFSIZE + j;
+                base_dst[dsp_i] += base_src[dsp_i];
+            }
         }
     }
 

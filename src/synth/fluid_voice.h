@@ -128,6 +128,7 @@ fluid_voice_t *new_fluid_voice(fluid_rvoice_eventhandler_t *handler, fluid_real_
 void delete_fluid_voice(fluid_voice_t *voice);
 
 void fluid_voice_start(fluid_voice_t *voice);
+void fluid_voice_set_midi_channel(fluid_voice_t *voice);
 void  fluid_voice_calculate_gen_pitch(fluid_voice_t *voice);
 
 int fluid_voice_init(fluid_voice_t *voice, fluid_sample_t *sample,

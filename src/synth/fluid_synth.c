@@ -283,6 +283,7 @@ void fluid_synth_settings(fluid_settings_t *settings)
     fluid_settings_add_option(settings, "synth.midi-bank-select", "mma");
 
     fluid_settings_register_int(settings, "synth.dynamic-sample-loading", 0, 0, 1, FLUID_HINT_TOGGLED);
+    fluid_settings_register_int(settings, "synth.channel-tap", 0, 0, 1, FLUID_HINT_TOGGLED);
     fluid_settings_register_int(settings, "synth.note-cut", 0, 0, 2, 0);
 
     fluid_settings_register_str(settings, "synth.portamento-time", "auto", 0);
@@ -972,12 +973,16 @@ new_fluid_synth(fluid_settings_t *settings)
 
     /* Allocate event queue for rvoice mixer */
     /* In an overflow situation, a new voice takes about 50 spaces in the queue! */
-    synth->eventhandler = new_fluid_rvoice_eventhandler(synth->polyphony * 64,
-                          synth->polyphony, synth->audio_groups,
-                          synth->effects_channels, synth->effects_groups,
-                          (fluid_real_t)sample_rate_max, synth->sample_rate,
-                          synth->reverb_type,
-                          synth->cores - 1, prio_level);
+    {
+        int channel_tap = 0;
+        fluid_settings_getint(settings, "synth.channel-tap", &channel_tap);
+        synth->eventhandler = new_fluid_rvoice_eventhandler(synth->polyphony * 64,
+                              synth->polyphony, synth->audio_groups,
+                              synth->effects_channels, synth->effects_groups,
+                              (fluid_real_t)sample_rate_max, synth->sample_rate,
+                              synth->reverb_type,
+                              synth->cores - 1, prio_level, channel_tap);
+    }
 
     if(synth->eventhandler == NULL)
     {
@@ -3756,6 +3761,96 @@ fluid_synth_unpin_preset(fluid_synth_t *synth, int sfont_id, int bank_num, int p
 }
 
 /**
+ * Per-MIDI-channel dry submix tap, for visualizers.
+ * See fluid_synth_get_channel_tap() in synth.h for details.
+ */
+int
+fluid_synth_get_channel_tap(fluid_synth_t *synth, int chan,
+                            float *left, float *right, int len)
+{
+    int ret, frames, i;
+    const fluid_real_t *tap_left = NULL;
+    const fluid_real_t *tap_right = NULL;
+
+    fluid_return_val_if_fail(synth != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(left != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(right != NULL, FLUID_FAILED);
+    fluid_return_val_if_fail(chan >= 0 && chan < 16, FLUID_FAILED);
+    fluid_return_val_if_fail(len >= 0, FLUID_FAILED);
+
+    fluid_synth_api_enter(synth);
+
+    ret = fluid_rvoice_mixer_get_channel_tap(synth->eventhandler->mixer, chan, &tap_left, &tap_right, &frames);
+    if(ret != FLUID_OK)
+    {
+        FLUID_API_RETURN(-1);
+    }
+
+    /* The tap holds the last mixer render. synth->cur of those frames have
+     * been emitted to the caller so far (the rest is residual for the next
+     * write), so the span tail ends at tap index cur. Copy ending there:
+     * frames before the current render are not in the tap. */
+    if(len > synth->cur)
+    {
+        len = synth->cur;
+    }
+
+    if(len > frames)
+    {
+        len = frames;
+    }
+
+    for(i = 0; i < len; i++)
+    {
+        left[i] = (float)tap_left[synth->cur - len + i];
+        right[i] = (float)tap_right[synth->cur - len + i];
+    }
+
+    FLUID_API_RETURN(len);
+}
+
+/**
+ * Enable or disable the per-MIDI-channel dry submix tap at runtime.
+ * See fluid_synth_set_channel_tap() in synth.h for details.
+ */
+int
+fluid_synth_set_channel_tap(fluid_synth_t *synth, int on)
+{
+    int ret;
+    fluid_rvoice_param_t param[MAX_EVENT_PARAMS];
+
+    fluid_return_val_if_fail(synth != NULL, FLUID_FAILED);
+
+    fluid_synth_api_enter(synth);
+
+    param[0].i = (on != 0);
+    ret = fluid_rvoice_eventhandler_push(synth->eventhandler,
+                                         fluid_rvoice_mixer_set_channel_tap,
+                                         synth->eventhandler->mixer,
+                                         param);
+
+    FLUID_API_RETURN(ret);
+}
+
+/**
+ * Current read cursor of the synth's internal render buffer.
+ * See fluid_synth_get_render_cursor() in synth.h for details.
+ */
+int
+fluid_synth_get_render_cursor(fluid_synth_t *synth)
+{
+    int cursor;
+
+    fluid_return_val_if_fail(synth != NULL, FLUID_FAILED);
+
+    fluid_synth_api_enter(synth);
+
+    cursor = synth->cur;
+
+    FLUID_API_RETURN(cursor);
+}
+
+/**
  * Select an instrument on a MIDI channel by SoundFont name, bank and program numbers.
  * @param synth FluidSynth instance
  * @param chan MIDI channel number (0 to MIDI channel count - 1)
@@ -5546,6 +5641,7 @@ fluid_synth_start_voice(fluid_synth_t *synth, fluid_voice_t *voice)
     fluid_synth_kill_by_exclusive_class_LOCAL(synth, voice);
 
     fluid_voice_start(voice);     /* Start the new voice */
+    fluid_voice_set_midi_channel(voice);
     fluid_voice_lock_rvoice(voice);
     fluid_rvoice_eventhandler_add_rvoice(synth->eventhandler, voice->rvoice);
     fluid_synth_api_exit(synth);

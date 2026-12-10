@@ -387,6 +387,63 @@ FLUIDSYNTH_API int fluid_synth_process(fluid_synth_t *synth, int len,
                                        int nout, float *out[]);
 /** @} Audio Rendering */
 
+/**
+ * Per-MIDI-channel dry submix tap, for visualizers.
+ *
+ * Only available when the synth was created with synth.channel-tap enabled.
+ * Copies the dry (pre-reverb/chorus) stereo submix of the given MIDI
+ * channel from the most recent render call into the caller-provided
+ * buffers, converting fluid_real_t to float like fluid_synth_write_float.
+ * The tap holds only the last mixer render (at most 8192 frames); the
+ * copy is aligned to the end of the caller's last write span, and the
+ * return value reports how many frames were copied (frames of the span
+ * before the last render, if any, are not in the tap and must be
+ * treated as missing).
+ *
+ * @param synth the synth
+ * @param chan MIDI channel, 0..15
+ * @param left destination for the left submix, must hold len frames
+ * @param right destination for the right submix, must hold len frames
+ * @param len number of frames to copy (clamped to what the tap holds)
+ * @return number of frames copied, or a negative value on failure
+ * (tap disabled, invalid channel)
+ * @since 2.6.4
+ *
+ * @ingroup AudioRendering
+ */
+FLUIDSYNTH_API int fluid_synth_get_channel_tap(fluid_synth_t *synth, int chan,
+                                               float *left, float *right, int len);
+
+/**
+ * Enable or disable the per-MIDI-channel dry submix tap at runtime.
+ * The tap buffers are allocated when the synth is created with
+ * synth.channel-tap enabled; this toggles only the accumulation, so
+ * enabling it later costs nothing while disabled.
+ *
+ * @param synth the synth
+ * @param on non-zero to enable accumulation
+ * @return FLUID_OK on success, FLUID_FAILED otherwise
+ * @since 2.6.4
+ *
+ * @ingroup AudioRendering
+ */
+FLUIDSYNTH_API int fluid_synth_set_channel_tap(fluid_synth_t *synth, int on);
+
+/**
+ * Current read cursor of the synth's internal render buffer, i.e. how
+ * many frames of the most recent mixer render have been emitted via
+ * fluid_synth_write_*() calls so far. Tap consumers that chunk their
+ * writes to the render block size use this to align themselves to
+ * render boundaries (see fluid_synth_get_channel_tap()).
+ *
+ * @param synth the synth
+ * @return the cursor position in frames, or a negative value on failure
+ * @since 2.6.4
+ *
+ * @ingroup AudioRendering
+ */
+FLUIDSYNTH_API int fluid_synth_get_render_cursor(fluid_synth_t *synth);
+
 
 /**
  * @defgroup iir_filter Effect - IIR Filter

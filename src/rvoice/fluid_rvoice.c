@@ -772,6 +772,13 @@ DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_interp_method)
     voice->dsp.interp_method = value;
 }
 
+DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_midi_channel)
+{
+    fluid_rvoice_t *voice = obj;
+
+    voice->chan = param[0].i;
+}
+
 DECLARE_FLUID_RVOICE_FUNCTION(fluid_rvoice_set_root_pitch_hz)
 {
     fluid_rvoice_t *voice = obj;
